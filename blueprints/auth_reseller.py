@@ -173,7 +173,8 @@ def _wireguard_client_script(username: str, password: str, router_ip: str) -> st
 :local wgId [/interface/wireguard find where name="wg-billing"]
 :if ([:len $wgId] = 0) do={{ :set wgId [/interface/wireguard add name="wg-billing"] }}
 :if ([:len [/ip/address find where interface="wg-billing" and address="{router_ip}/32"]] = 0) do={{ /ip/address add address="{router_ip}/32" interface="wg-billing" comment="billing WireGuard" }}
-:if ([:len [/interface/wireguard/peers find where interface="wg-billing"]] = 0) do={{ /interface/wireguard/peers add interface="wg-billing" public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s comment="billing server" }}
+:local peerId [/interface/wireguard/peers find where interface="wg-billing" and comment="billing server"]
+:if ([:len $peerId] = 0) do={{ /interface/wireguard/peers add interface="wg-billing" public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s comment="billing server" }} else={{ /interface/wireguard/peers set $peerId public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s }}
 :if ([:len [/ip/route find where dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" and comment="billing WireGuard"]] = 0) do={{ /ip/route add dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" gateway="wg-billing" comment="billing WireGuard" }}
 :if ([:len [/ip/firewall/filter find where comment="billing WireGuard API"]] = 0) do={{ /ip/firewall/filter add chain=input action=accept in-interface="wg-billing" protocol=tcp dst-port=80 comment="billing WireGuard API" place-before=0 }}
 '''
