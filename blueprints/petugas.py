@@ -268,7 +268,7 @@ def login_petugas(petugas_slug: str):
                     print(f"[petugas.login_petugas] Router IP dari Router Admin = {router_ip}")
 
                     if not router_ip:
-                        error = "Pastikan router reseller sudah terkoneksi ke Router Utama via L2TP."
+                        error = "Pastikan router reseller sudah terdaftar dan terkoneksi ke Router Utama via WireGuard."
                     else:
                         session.clear()
                         session["petugas_slug"] = petugas_slug

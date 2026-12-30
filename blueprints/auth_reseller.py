@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import requests
+import base64
+import ipaddress
 from requests.auth import HTTPBasicAuth
 
 from flask import (
@@ -93,78 +95,112 @@ def _router_admin_request(
 
 
 
-def _create_l2tp_secret_for_reseller(username: str, password: str) -> None:
-    """
-    Membuat PPP secret (L2TP) di Router Admin untuk reseller baru.
+def _validate_wireguard_public_key(value: str) -> str:
+    key = value.strip()
+    try:
+        raw = base64.b64decode(key, validate=True)
+    except Exception as exc:
+        raise ValueError("Public key WireGuard tidak valid.") from exc
+    if len(raw) != 32:
+        raise ValueError("Public key WireGuard harus berisi 32 byte.")
+    return key
 
-    Body JSON dikirim ke:
-      PUT /rest/ppp/secret
 
-    Field penting:
-    - name     : username reseller (L2TP)
-    - password : password L2TP
-    - service  : "l2tp"
-    """
-    body = {
-        "name": username,
-        "password": password,
-        "service": "l2tp",
-        "profile": "billing",
-        "comment": "billing",
-    }
-    _router_admin_request("PUT", "/ppp/secret", json_body=body)
+def _wireguard_peers() -> list[dict]:
+    data = _router_admin_request("GET", "/interface/wireguard/peers")
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _create_wireguard_peer(username: str, public_key: str) -> str:
+    """Register a reseller WireGuard peer and return its tunnel IP."""
+    public_key = _validate_wireguard_public_key(public_key)
+    peers = _wireguard_peers()
+    comment = f"billing:{username}"
+
+    for peer in peers:
+        if peer.get("comment") == comment:
+            if peer.get("public-key") == public_key:
+                allowed = str(peer.get("allowed-address") or "").split(",")[0].strip()
+                return str(ipaddress.ip_interface(allowed).ip)
+            raise RuntimeError("Peer WireGuard untuk reseller ini sudah ada dengan public key berbeda.")
+        if peer.get("public-key") == public_key:
+            raise RuntimeError("Public key WireGuard ini sudah dipakai peer lain.")
+
+    used = set()
+    for peer in peers:
+        for item in str(peer.get("allowed-address") or "").split(","):
+            try:
+                ip = ipaddress.ip_interface(item.strip()).ip
+                if ip in ipaddress.ip_network("10.255.255.0/24"):
+                    used.add(ip)
+            except ValueError:
+                continue
+
+    tunnel_ip = next((ipaddress.ip_address(f"10.255.255.{n}") for n in range(3, 255)
+                      if ipaddress.ip_address(f"10.255.255.{n}") not in used), None)
+    if tunnel_ip is None:
+        raise RuntimeError("Tidak ada alamat WireGuard reseller yang tersedia.")
+
+    _router_admin_request(
+        "PUT", "/interface/wireguard/peers",
+        json_body={
+            "interface": Config.WIREGUARD_INTERFACE,
+            "public-key": public_key,
+            "allowed-address": f"{tunnel_ip}/32",
+            "comment": comment,
+        },
+    )
+    return str(tunnel_ip)
+
+
+def _delete_wireguard_peer(public_key: str) -> None:
+    for peer in _wireguard_peers():
+        if peer.get("public-key") == public_key and peer.get(".id"):
+            _router_admin_request("DELETE", f"/interface/wireguard/peers/{peer['.id']}")
+            return
+
+
+def _wireguard_client_script(username: str, password: str, router_ip: str) -> str:
+    endpoint_host, endpoint_port = Config.WIREGUARD_SERVER_ENDPOINT.rsplit(":", 1)
+    return f'''# Jalankan sekali di terminal MikroTik reseller.
+:if ([:len [/user find where name="{username}"]] = 0) do={{ /user add name="{username}" password="{password}" group=full comment="billing" }}
+:local wgId [/interface/wireguard find where name="wg-billing"]
+:if ([:len $wgId] = 0) do={{ :set wgId [/interface/wireguard add name="wg-billing"] }}
+:if ([:len [/ip/address find where interface="wg-billing" and address="{router_ip}/32"]] = 0) do={{ /ip/address add address="{router_ip}/32" interface="wg-billing" comment="billing WireGuard" }}
+:if ([:len [/interface/wireguard/peers find where interface="wg-billing"]] = 0) do={{ /interface/wireguard/peers add interface="wg-billing" public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s comment="billing server" }}
+:if ([:len [/ip/route find where dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" and comment="billing WireGuard"]] = 0) do={{ /ip/route add dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" gateway="wg-billing" comment="billing WireGuard" }}
+:if ([:len [/ip/firewall/filter find where comment="billing WireGuard API"]] = 0) do={{ /ip/firewall/filter add chain=input action=accept in-interface="wg-billing" protocol=tcp dst-port=80 comment="billing WireGuard API" place-before=0 }}
+'''
 
 
 
 def _get_router_ip_for_reseller(username: str) -> str | None:
-    """
-    Ambil IP router reseller dari Router Admin berdasarkan PPP active (L2TP).
-
-    Alur:
-    - GET /rest/ppp/active  di Router Admin
-    - Response biasanya list of dict:
-        [
-          {
-            "name": "warganet",
-            "address": "10.168.255.254",
-            "caller-id": "203.190.46.183",
-            ...
-          },
-          ...
-        ]
-    - Kita cari entry dengan name == username
-    - Ambil field "address" sebagai IP router reseller (IP L2TP remote)
-    """
+    """Get a reseller tunnel IP from its RouterOS WireGuard peer."""
     try:
-        data = _router_admin_request("GET", "/ppp/active")
+        data = _wireguard_peers()
     except Exception as e:
-        print(f"[RouterAdmin] gagal ambil /ppp/active: {e}")
+        print(f"[RouterAdmin] gagal ambil WireGuard peers: {e}")
         return None
 
     if data is None:
         return None
 
-    # Jika RouterOS mengembalikan 1 object saja (tidak umum, tapi kita antisipasi)
-    if isinstance(data, dict):
-        data_list = [data]
-    elif isinstance(data, list):
-        data_list = data
-    else:
-        return None
-
-    for row in data_list:
-        if not isinstance(row, dict):
+    for row in data:
+        if row.get("comment") != f"billing:{username}":
             continue
-        if row.get("name") != username:
-            continue
-        addr = row.get("address")
-        if isinstance(addr, str) and addr.strip():
-            ip = addr.strip()
-            # kalau formatnya "10.168.255.254/32" atau sejenis, ambil bagian depannya
-            ip = ip.split()[0]
-            ip = ip.split("/")[0]
-            print(f"[RouterAdmin] IP router untuk {username} = {ip}")
+        addr = str(row.get("allowed-address") or "").split(",")[0].strip()
+        try:
+            ip = str(ipaddress.ip_interface(addr).ip)
+            print(f"[RouterAdmin] IP WireGuard untuk {username} = {ip}")
             return ip
+        except ValueError:
+            return None
 
     # Tidak ketemu entry dengan name = username
     return None
@@ -187,6 +223,8 @@ def register():
     display_name = ""
     wa_number = ""
     email = ""
+    public_key = ""
+    wg_script = None
 
     if request.method == "POST":
         username = (request.form.get("username") or "").strip()
@@ -194,28 +232,30 @@ def register():
         display_name = (request.form.get("display_name") or "").strip()
         wa_number = (request.form.get("wa_number") or "").strip()
         email = (request.form.get("email") or "").strip()
+        public_key = (request.form.get("public_key") or "").strip()
 
         # Validasi dasar
-        if not username or not password:
-            error = "Username dan password wajib diisi."
+        if not username or not password or not public_key:
+            error = "Username, password, dan public key WireGuard wajib diisi."
         else:
             # Cek apakah username sudah ada di resellers
             existing = db.query_one(
-                "SELECT id FROM resellers WHERE router_username = %(u)s",
+                "SELECT id, router_password, is_active FROM resellers WHERE router_username = %(u)s",
                 {"u": username},
             )
-            if existing:
-                error = "Username sudah terdaftar sebagai reseller."
+            if existing and existing["router_password"] != password:
+                error = "Password salah untuk akun reseller tersebut."
+            elif existing and not existing["is_active"]:
+                error = "Akun reseller sedang non-aktif. Hubungi admin."
             else:
-                # 3) Buat PPP secret di Router Admin
                 try:
-                    _create_l2tp_secret_for_reseller(username, password)
+                    router_ip = _create_wireguard_peer(username, public_key)
                 except Exception as e:
-                    error = f"Gagal membuat L2TP di Router Admin: {e}"
+                    error = f"Gagal menyiapkan peer WireGuard: {e}"
                 else:
-                    # 4) Simpan reseller di DB (pakai db.execute agar commit)
-                    try:
-                        db.execute(
+                    if not existing:
+                        try:
+                            db.execute(
                             """
                             INSERT INTO resellers
                                 (router_username, router_password, display_name,
@@ -223,19 +263,21 @@ def register():
                             VALUES
                                 (%(u)s, %(p)s, %(dn)s, %(wa)s, %(em)s, TRUE, NOW(), NOW())
                             """,
-                            {
-                                "u": username,
-                                "p": password,
-                                "dn": display_name or username,
-                                "wa": wa_number or None,
-                                "em": email or None,
-                            },
-                        )
-                    except Exception as e:
-                        error = f"Gagal menyimpan reseller ke database: {e}"
-                    else:
-                        # 5) Redirect ke login dengan pesan sukses
-                        return redirect(url_for("auth_reseller.login") + "?registered=1")
+                                {
+                                    "u": username, "p": password,
+                                    "dn": display_name or username,
+                                    "wa": wa_number or None, "em": email or None,
+                                },
+                            )
+                        except Exception as e:
+                            try:
+                                _delete_wireguard_peer(public_key)
+                            except Exception:
+                                pass
+                            error = f"Gagal menyimpan reseller ke database: {e}"
+                    if not error:
+                        success = f"Peer WireGuard berhasil dibuat. IP tunnel router Anda: {router_ip}"
+                        wg_script = _wireguard_client_script(username, password, router_ip)
 
     body_html = """
 <div class="flex min-h-[60vh] items-center justify-center">
@@ -246,9 +288,16 @@ def register():
         <span>Registrasi Reseller</span>
       </h1>
       <p class="text-xs text-slate-400">
-        Daftarkan akun reseller baru. Username dan password akan dipakai untuk PPP (L2TP) dan login panel ini.
+        Daftarkan akun reseller atau migrasikan akun lama ke WireGuard. Buat interface WireGuard di router terlebih dahulu, lalu masukkan public key-nya.
       </p>
     </div>
+
+    {% if wg_script %}
+      <div class="rounded-md border border-emerald-500/60 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100 space-y-2">
+        <p>Jalankan konfigurasi ini di terminal MikroTik reseller:</p>
+        <textarea readonly rows="8" class="w-full rounded border border-slate-700 bg-slate-950 p-2 text-[11px] font-mono text-slate-100">{{ wg_script }}</textarea>
+      </div>
+    {% endif %}
 
     {% if error %}
       <div class="rounded-md border border-rose-500/60 bg-rose-500/10 px-3 py-2 text-xs text-rose-100">
@@ -265,7 +314,7 @@ def register():
     <form method="post" class="space-y-4">
       <div class="space-y-1 text-sm">
         <label class="block text-xs font-medium text-slate-300">
-          👤 Username (L2TP / PPP Name)
+          👤 Username reseller
         </label>
         <input
           type="text"
@@ -288,9 +337,15 @@ def register():
       </div>
 
       <div class="space-y-1 text-sm">
-        <label class="block text-xs font-medium text-slate-300">
-          🏷️ Nama Reseller (optional)
-        </label>
+        <label class="block text-xs font-medium text-slate-300">Public key WireGuard router</label>
+        <input type="text" name="public_key" value="{{ public_key or '' }}" required
+          placeholder="base64 public key dari RouterOS"
+          class="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 focus:border-emerald-500 focus:outline-none">
+        <p class="text-[11px] text-slate-400">Buat interface dengan <code>/interface wireguard add name=wg-billing</code>, lalu ambil public key dengan <code>:put [/interface wireguard get [find name=wg-billing] public-key]</code>.</p>
+      </div>
+
+      <div class="space-y-1 text-sm">
+        <label class="block text-xs font-medium text-slate-300">Nama reseller (opsional)</label>
         <input
           type="text"
           name="display_name"
@@ -353,6 +408,8 @@ def register():
             "display_name": display_name,
             "wa_number": wa_number,
             "email": email,
+            "public_key": public_key,
+            "wg_script": wg_script,
         },
     )
 
@@ -384,7 +441,7 @@ def login():
     error: str | None = None
     info: str | None = None
     username = ""
-    l2tp_script: str | None = None  # <-- tambahan
+    wg_script: str | None = None
 
     # pesan kecil kalau baru selesai registrasi
     if request.args.get("registered"):
@@ -417,24 +474,7 @@ def login():
                 # 2) Ambil IP router dari Router Admin
                 router_ip = _get_router_ip_for_reseller(username)
                 if not router_ip:
-                    # Error + script bantuan L2TP
-                    error = (
-                        "Pastikan router Anda sudah terkoneksi ke Router Utama via L2TP."
-                    )
-
-                    # Script Mikrotik untuk membuat L2TP client
-                    l2tp_script = f"""/user add name="{username}" password="{password}" group=full comment="billing"
-
-# --- Buat koneksi L2TP client ke Router Utama ---
-/interface l2tp-client
-add name={username}-l2tp \\
-    connect-to=203.190.43.51 \\
-    user="{username}" \\
-    password="{password}" \\
-    profile=default-encryption \\
-    use-ipsec=no \\
-    disabled=no
-"""
+                    error = "Router belum terdaftar sebagai peer WireGuard. Buka halaman registrasi/migrasi dan masukkan public key router."
 
                 else:
                     # 3) Set session
@@ -482,16 +522,14 @@ add name={username}-l2tp \\
       </div>
     {% endif %}
 
-    {% if l2tp_script %}
+    {% if wg_script %}
       <div class="rounded-md border border-amber-500/60 bg-amber-500/10 px-3 py-2 text-xs text-amber-100 space-y-2">
         <p class="text-[11px] leading-relaxed">
-          💡 <b>Petunjuk L2TP:</b><br>
-          Router Anda belum terdeteksi di Router Utama.<br>
-          Jalankan script berikut di <b>terminal Mikrotik</b> (Winbox / SSH), lalu coba login kembali.
+          Router Anda perlu didaftarkan melalui halaman registrasi/migrasi WireGuard sebelum login.
         </p>
         <textarea readonly rows="8"
                   class="w-full rounded border border-slate-700 bg-slate-950 p-2 text-[11px] font-mono text-slate-100">
-{{ l2tp_script }}
+{{ wg_script }}
         </textarea>
       </div>
     {% endif %}
@@ -546,7 +584,7 @@ add name={username}-l2tp \\
             "error": error,
             "info": info,
             "username": username,
-            "l2tp_script": l2tp_script,  # <-- jangan lupa kirim ke template
+            "wg_script": wg_script,
         },
     )
 

@@ -141,7 +141,7 @@ def settings():
       <dd class="font-mono text-slate-100">{{ router_username }}</dd>
     </div>
     <div class="flex justify-between gap-2">
-      <dt class="text-slate-400">Router IP (L2TP address)</dt>
+      <dt class="text-slate-400">Router IP (WireGuard)</dt>
       <dd class="font-mono text-emerald-300">{{ router_ip or '-' }}</dd>
     </div>
   </dl>
