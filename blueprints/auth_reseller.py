@@ -171,10 +171,9 @@ def _wireguard_client_script(username: str, password: str, router_ip: str) -> st
     return f'''# Jalankan sekali di terminal MikroTik reseller.
 :if ([:len [/user find where name="{username}"]] = 0) do={{ /user add name="{username}" password="{password}" group=full comment="billing" }}
 :local wgId [/interface/wireguard find where name="wg-antarrouter"]
-:if ([:len $wgId] = 0) do={{ :set wgId [/interface/wireguard find where name="wg-billing"] }}
-:if ([:len $wgId] = 0) do={{ :set wgId [/interface/wireguard add name="wg-antarrouter"] }} else={{ /interface/wireguard set $wgId name="wg-antarrouter" }}
+:if ([:len $wgId] = 0) do={{ :set wgId [/interface/wireguard add name="wg-antarrouter"] }}
 :if ([:len [/ip/address find where interface="wg-antarrouter" and address="{router_ip}/32"]] = 0) do={{ /ip/address add address="{router_ip}/32" interface="wg-antarrouter" comment="billing WireGuard" }}
-:local peerId [/interface/wireguard/peers find where interface="wg-antarrouter" and comment="billing server"]
+:local peerId [/interface/wireguard/peers find where interface="wg-antarrouter" and public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}"]
 :if ([:len $peerId] = 0) do={{ /interface/wireguard/peers add interface="wg-antarrouter" public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s comment="billing server" }} else={{ /interface/wireguard/peers set $peerId public-key="{Config.WIREGUARD_SERVER_PUBLIC_KEY}" endpoint-address="{endpoint_host}" endpoint-port={endpoint_port} allowed-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" persistent-keepalive=25s }}
 :local routeId [/ip/route find where dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" and comment="billing WireGuard"]
 :if ([:len $routeId] = 0) do={{ /ip/route add dst-address="{Config.WIREGUARD_SERVER_ADDRESS}/32" gateway="wg-antarrouter" comment="billing WireGuard" }} else={{ /ip/route set $routeId gateway="wg-antarrouter" }}
